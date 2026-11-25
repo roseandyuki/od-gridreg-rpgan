@@ -1,0 +1,54 @@
+# Default configuration for OD-GridReg-RpGAN (PI -> Nissl 256x256)
+
+data:
+  region_um: 1300.0
+  # Keep PI intensity faithful to Nissl staining depth (no +-15% destructive gain)
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  width: 64
+  context_mode: pooled        # pooled | none
+  reg_grid_size: 8            # 8x8 control grid -> 32px spacing (> single neuron diameter)
+  reg_max_disp_px: 4.5        # bounded +-4.5 px
+  disc_width: 64
+  disc_scales: 3              # 256 / 128 / 64
+
+loss:
+  interior_crop: 6            # evaluate all losses on valid [6:-6, 6:-6] (244x244)
+  od_w4: 1.0                  # 4x downsampled OD Charbonnier (locks macro SSIM & staining depth)
+  od_w2: 0.7                  # 2x downsampled OD Charbonnier (locks soma structure)
+  od_w1_start: 0.5            # 1x pixel OD Charbonnier before GAN stage
+  od_w1_end: 0.10             # annealed 1x pixel OD weight during GAN stage
+  vgg_weight: 0.5             # frozen VGG19 perceptual loss on aligned (pred, y_u)
+  vgg_layers: [3, 8, 17, 20]
+  adv_weight: 0.15            # Paired Spatial-Relativistic GAN weight (ramped 0 -> 0.15)
+  fm_weight: 2.0              # Multi-scale D Feature Matching weight
+  r1_gamma: 1.0               # fp32 zero-centered Lazy R1 + R2 gradient penalty
+  r1_every: 16
+  reg_mag_weight: 0.001       # light elastic spring prior on 8x8 grid (px^2)
+  reg_tv_weight: 0.005        # smoothness prior on 8x8 grid
+
+train:
+  seed: 20261125
+  batch_size: 8
+  workers: 4
+  total_steps: 12000
+  stage2_start: 1500          # turn on 8x8 R + start D-only warmup
+  stage3_start: 3000          # start ramping G adversarial + FM + annealing 1x OD
+  adv_ramp_steps: 1000        # ramp adv_weight 0 -> target over 3000..4000
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 2.0e-4
+  lr_d: 1.5e-4
+  g_d_ratio: 1                # 1 D step per G step (paired RpGAN is smooth & stable)
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16             # bf16 | fp16 | fp32 (auto-falls back to fp32 on CPU)
+  log_every: 100
+  val_every: 1000
+  save_every: 2000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex             # strictly independent evaluation only
