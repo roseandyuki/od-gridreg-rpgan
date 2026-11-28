@@ -1,0 +1,54 @@
+# Full-budget (~10.8 epochs on 36,924 tiles) configuration for OD-GridReg-RpGAN
+# Rebalances OD regression vs healthy Paired Spatial-Relativistic GAN + VGG19
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  width: 64
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 2.0
+  disc_width: 64
+  disc_scales: 3
+
+loss:
+  interior_crop: 6
+  od_w4: 0.5
+  od_w2: 0.3
+  od_w1_start: 0.3
+  od_w1_end: 0.05
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  adv_weight: 0.5
+  fm_weight: 3.0
+  r1_gamma: 1.0
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261128
+  batch_size: 16
+  workers: 4
+  total_steps: 25000          # 25k * 16 = 400k samples (~10.8 epochs on 36,924 tiles)
+  stage2_start: 2000          # enable R + D-only warmup
+  stage3_start: 4000          # ramp RpGAN + FM + anneal 1x OD
+  adv_ramp_steps: 1500
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 2.0e-4
+  lr_d: 1.5e-4
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2500
+  save_every: 5000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex
