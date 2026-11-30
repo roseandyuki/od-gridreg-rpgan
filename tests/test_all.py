@@ -12,6 +12,7 @@ import torch
 
 from od_gridreg_rpgan.eval import run_eval
 from od_gridreg_rpgan.losses import (
+    _gram_matrix,
     lazy_r1_r2_penalty,
     paired_relativistic_d_loss,
     paired_relativistic_g_loss,
@@ -75,20 +76,24 @@ def test_control_grid_registrar_zero_init_and_bounded_warp():
 
 
 def test_paired_relativistic_discriminator_and_r1_r2():
-    disc = MultiScaleRelativisticDiscriminator(in_channels=6, width=16, scales=3)
-    pi = torch.rand(2, 3, 244, 244)
-    real = torch.rand(2, 3, 244, 244)
-    fake = torch.rand(2, 3, 244, 244, requires_grad=True)
-    r_outs = disc(pi, real)
-    f_outs = disc(pi, fake)
-    d_res = paired_relativistic_d_loss(r_outs, f_outs)
-    g_res = paired_relativistic_g_loss(r_outs, f_outs, fm_weight=2.0)
-    r12 = lazy_r1_r2_penalty(disc, pi, real, fake.detach())
-    assert torch.isfinite(d_res["loss"])
-    assert torch.isfinite(g_res["total"])
-    assert torch.isfinite(r12) and float(r12) >= 0.0
-    (g_res["total"]).backward()
-    assert fake.grad is not None and torch.isfinite(fake.grad).all()
+    for use_sn in (True, False):
+        disc = MultiScaleRelativisticDiscriminator(in_channels=6, width=16, scales=3, use_sn=use_sn)
+        pi = torch.rand(2, 3, 244, 244)
+        real = torch.rand(2, 3, 244, 244)
+        fake = torch.rand(2, 3, 244, 244, requires_grad=True)
+        r_outs = disc(pi, real)
+        f_outs = disc(pi, fake)
+        d_res = paired_relativistic_d_loss(r_outs, f_outs)
+        g_res = paired_relativistic_g_loss(r_outs, f_outs, fm_weight=2.0)
+        r12 = lazy_r1_r2_penalty(disc, pi, real, fake.detach())
+        assert torch.isfinite(d_res["loss"])
+        assert torch.isfinite(g_res["total"])
+        assert torch.isfinite(r12) and float(r12) >= 0.0
+        g_res["total"].backward()
+        assert fake.grad is not None and torch.isfinite(fake.grad).all()
+    feat = torch.randn(2, 16, 32, 32)
+    gram = _gram_matrix(feat)
+    assert gram.shape == (2, 16, 16) and torch.isfinite(gram).all()
 
 
 def test_metrics_identical_and_scale_decoupled_loss():

@@ -213,13 +213,21 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
         max_disp_px=float(cfg["model"]["reg_max_disp_px"]),
     ).to(device)
     disc = MultiScaleRelativisticDiscriminator(
-        in_channels=6, width=int(cfg["model"]["disc_width"]), scales=int(cfg["model"]["disc_scales"]),
+        in_channels=6,
+        width=int(cfg["model"]["disc_width"]),
+        scales=int(cfg["model"]["disc_scales"]),
+        use_sn=bool(cfg["model"].get("disc_use_sn", True)),
     ).to(device)
     ema = ModelEMA(gen, decay=float(cfg["train"]["ema_decay"]))
 
     vgg = None
     if float(cfg["loss"]["vgg_weight"]) > 0 and vgg_weights is not None:
-        vgg = VGGPerceptualLoss(vgg_weights, cfg["loss"]["vgg_layers"]).to(device)
+        vgg = VGGPerceptualLoss(
+            vgg_weights,
+            layers=cfg["loss"]["vgg_layers"],
+            gram_layers=cfg["loss"].get("vgg_gram_layers", [3, 8]),
+            gram_weight=float(cfg["loss"].get("vgg_gram_weight", 0.0)),
+        ).to(device)
     elif float(cfg["loss"]["vgg_weight"]) > 0:
         print("WARNING: vgg_weight > 0 but --vgg-weights not provided; VGG perceptual loss disabled.", flush=True)
 

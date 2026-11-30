@@ -72,7 +72,10 @@ def run_eval(checkpoint: Path, dataset: Path, slides: Path | None, split: str,
     disc = None
     if "discriminator" in ckpt:
         disc = MultiScaleRelativisticDiscriminator(
-            in_channels=6, width=int(cfg["model"]["disc_width"]), scales=int(cfg["model"]["disc_scales"]),
+            in_channels=6,
+            width=int(cfg["model"]["disc_width"]),
+            scales=int(cfg["model"]["disc_scales"]),
+            use_sn=bool(cfg["model"].get("disc_use_sn", True)),
         ).to(device)
         disc.load_state_dict(ckpt["discriminator"])
         disc.eval()

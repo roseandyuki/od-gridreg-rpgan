@@ -68,10 +68,22 @@ def registration_loss(
     return {"total": total, "align": align.detach(), "mag": mag.detach(), "tv": tv.detach()}
 
 
-class VGGPerceptualLoss(nn.Module):
-    """Offline frozen VGG19 feature L1 loss (strictly local weights, zero network access)."""
+def _gram_matrix(feat: Tensor) -> Tensor:
+    b, c, h, w = feat.shape
+    f = feat.float().reshape(b, c, h * w)
+    return torch.bmm(f, f.transpose(1, 2)) / float(h * w)
 
-    def __init__(self, weights_path: str | Path, layers: list[int] | None = None):
+
+class VGGPerceptualLoss(nn.Module):
+    """Offline frozen VGG19 feature L1 + optional early-layer Gram texture loss."""
+
+    def __init__(
+        self,
+        weights_path: str | Path,
+        layers: list[int] | None = None,
+        gram_layers: list[int] | None = None,
+        gram_weight: float = 0.0,
+    ):
         super().__init__()
         from torchvision.models import vgg19
 
@@ -88,7 +100,10 @@ class VGGPerceptualLoss(nn.Module):
             raise ValueError(f"Invalid torchvision VGG19 state dict: {weights_path}")
         model.load_state_dict(state, strict=False)
         self.layers = set(layers if layers is not None else [3, 8, 17, 20])
-        self.features = model.features[:max(self.layers) + 1].eval()
+        self.gram_layers = set(gram_layers if gram_layers is not None else [3, 8])
+        self.gram_weight = float(gram_weight)
+        max_layer = max(self.layers | (self.gram_layers if self.gram_weight > 0 else set()))
+        self.features = model.features[:max_layer + 1].eval()
         for p in self.features.parameters():
             p.requires_grad_(False)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406])[None, :, None, None])
@@ -102,13 +117,19 @@ class VGGPerceptualLoss(nn.Module):
     def forward(self, pred: Tensor, target: Tensor, interior_crop: int = 6) -> Tensor:
         pred = (crop_interior(pred.float(), interior_crop) - self.mean) / self.std
         target = (crop_interior(target.float(), interior_crop) - self.mean) / self.std
-        loss = pred.new_zeros(())
+        content = pred.new_zeros(())
+        gram = pred.new_zeros(())
         for idx, layer in enumerate(self.features):
             pred = layer(pred)
             target = layer(target)
             if idx in self.layers:
-                loss = loss + F.l1_loss(pred, target.detach())
-        return loss / len(self.layers)
+                content = content + F.l1_loss(pred, target.detach())
+            if self.gram_weight > 0 and idx in self.gram_layers:
+                gram = gram + F.l1_loss(_gram_matrix(pred), _gram_matrix(target.detach()))
+        total = content / len(self.layers)
+        if self.gram_weight > 0 and self.gram_layers:
+            total = total + self.gram_weight * (gram / len(self.gram_layers))
+        return total
 
 
 def paired_relativistic_d_loss(

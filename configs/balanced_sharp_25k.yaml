@@ -1,0 +1,60 @@
+# Balanced sharp photorealistic config for OD-GridReg-RpGAN (bs16, 25k steps ~ 10.8 epochs)
+# Key 3 surgical upgrades over full_25k_bs16.yaml:
+#   1) Unchoke RpGAN D: disc_use_sn=false + r1_gamma=0.1 (pure R3GAN recipe, fixes d_gap=0.02)
+#   2) Mild SSIM trade-off to unlock 1-3px nuclear rims: od_w4=0.4, od_w2=0.10, od_w1_end=0.0
+#   3) Add phase-invariant early-layer VGG Gram texture loss (layers [3, 8], weight 1.0)
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  width: 64
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 2.0
+  disc_width: 64
+  disc_scales: 3
+  disc_use_sn: false          # Do NOT combine SpectralNorm with R1+R2 (prevents D suffocation)
+
+loss:
+  interior_crop: 6
+  od_w4: 0.4                  # Macro structure & SSIM/PSNR anchor
+  od_w2: 0.10                 # Light 2px soma anchor without choking nuclear membranes
+  od_w1_start: 0.3
+  od_w1_end: 0.0              # Zero 1px pixel L1 during GAN stage -> crisp membranes & neuropil
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  vgg_gram_layers: [3, 8]     # Early-layer phase-invariant texture & nuclear rim contrast
+  vgg_gram_weight: 1.0
+  adv_weight: 0.5
+  fm_weight: 3.0
+  r1_gamma: 0.1               # True R3GAN scale (keeps D sharp and awake, d_gap ~ 0.4-1.2)
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261130
+  batch_size: 16
+  workers: 4
+  total_steps: 25000          # ~10.8 epochs on 36,924 tiles
+  stage2_start: 2000          # enable R + D-only warmup
+  stage3_start: 4000          # ramp RpGAN + FM + anneal 1x OD to 0.0
+  adv_ramp_steps: 1500
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 2.0e-4
+  lr_d: 2.0e-4
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2500
+  save_every: 5000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex

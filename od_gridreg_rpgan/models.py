@@ -271,21 +271,22 @@ class ControlGridRegistrar(nn.Module):
 
 
 class PatchDiscriminator(nn.Module):
-    """Anti-aliased Spectral-Norm PatchGAN (Conv3x3 + AvgPool2d, zero checkerboard)."""
+    """Anti-aliased PatchGAN (Conv3x3 + AvgPool2d, zero checkerboard; optional SN)."""
 
-    def __init__(self, in_channels: int = 6, width: int = 64):
+    def __init__(self, in_channels: int = 6, width: int = 64, use_sn: bool = True):
         super().__init__()
+        wrap = spectral_norm if use_sn else (lambda m: m)
         chs = [in_channels, width, width * 2, width * 4, width * 4]
         self.blocks = nn.ModuleList()
         for i in range(4):
             layers: list[nn.Module] = [
-                spectral_norm(nn.Conv2d(chs[i], chs[i + 1], 3, padding=1)),
+                wrap(nn.Conv2d(chs[i], chs[i + 1], 3, padding=1)),
                 nn.LeakyReLU(0.2, inplace=False),
             ]
             if i < 3:
                 layers.append(nn.AvgPool2d(2))
             self.blocks.append(nn.Sequential(*layers))
-        self.final = spectral_norm(nn.Conv2d(chs[-1], 1, 3, padding=1))
+        self.final = wrap(nn.Conv2d(chs[-1], 1, 3, padding=1))
 
     def forward(self, pi: Tensor, rgb: Tensor) -> tuple[Tensor, list[Tensor]]:
         x = torch.cat((pi, rgb), dim=1)
@@ -299,11 +300,13 @@ class PatchDiscriminator(nn.Module):
 class MultiScaleRelativisticDiscriminator(nn.Module):
     """3-scale (256 / 128 / 64) conditional PatchGAN for Paired Spatial-Relativistic GAN."""
 
-    def __init__(self, in_channels: int = 6, width: int = 64, scales: int = 3):
+    def __init__(self, in_channels: int = 6, width: int = 64, scales: int = 3, use_sn: bool = True):
         super().__init__()
         if not 1 <= scales <= 3:
             raise ValueError("scales must be in 1..3")
-        self.discriminators = nn.ModuleList(PatchDiscriminator(in_channels, width) for _ in range(scales))
+        self.discriminators = nn.ModuleList(
+            PatchDiscriminator(in_channels, width, use_sn=use_sn) for _ in range(scales)
+        )
 
     def forward(self, pi: Tensor, rgb: Tensor) -> list[tuple[Tensor, list[Tensor]]]:
         outs = []
