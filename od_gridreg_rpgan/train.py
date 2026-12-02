@@ -362,6 +362,9 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 w2=float(cfg["loss"]["od_w2"]),
                 w1=cur_w1,
                 interior_crop=crop,
+                fg_boost=float(cfg["loss"].get("od_fg_boost", 0.0)),
+                fg_floor=float(cfg["loss"].get("od_fg_floor", 0.18)),
+                fg_span=float(cfg["loss"].get("od_fg_span", 0.35)),
             )
             g_total = od_loss
             vgg_val = 0.0

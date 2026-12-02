@@ -17,8 +17,12 @@ import torch.nn.functional as F
 from .physics import crop_interior
 
 
-def _charbonnier_per_item(pred: Tensor, target: Tensor, eps: float = 1e-6) -> Tensor:
-    return torch.sqrt((pred.float() - target.float()).square() + eps).mean(dim=(1, 2, 3))
+def _charbonnier_per_item(pred: Tensor, target: Tensor, eps: float = 1e-6, weight: Tensor | None = None) -> Tensor:
+    err = torch.sqrt((pred.float() - target.float()).square() + eps)
+    if weight is None:
+        return err.mean(dim=(1, 2, 3))
+    w = weight.float()
+    return (err * w).sum(dim=(1, 2, 3)) / (w.sum(dim=(1, 2, 3)) * err.shape[1]).clamp_min(1.0)
 
 
 def scale_decoupled_od_loss(
@@ -29,8 +33,15 @@ def scale_decoupled_od_loss(
     w2: float = 0.7,
     w1: float = 0.5,
     interior_crop: int = 6,
+    fg_boost: float = 0.0,
+    fg_floor: float = 0.18,
+    fg_span: float = 0.35,
 ) -> Tensor:
-    """Multi-scale OD Charbonnier loss: strong 4x/2x structure lock + annealed 1x pixel term."""
+    """Multi-scale OD Charbonnier loss: strong 4x/2x structure lock + annealed 1x pixel term.
+
+    When fg_boost > 0, upweights high-OD basophilic soma pixels relative to pale neuropil
+    background purely from Beer-Lambert target optical density (zero external segmentation).
+    """
     p = crop_interior(od_pred.float(), interior_crop)
     t = crop_interior(od_target.float(), interior_crop)
     q = quality.float()
@@ -41,7 +52,11 @@ def scale_decoupled_od_loss(
             continue
         ps = F.avg_pool2d(p, scale) if scale > 1 else p
         ts = F.avg_pool2d(t, scale) if scale > 1 else t
-        per_item = _charbonnier_per_item(ps, ts)
+        pix_w = None
+        if fg_boost > 0:
+            fg = ((ts.detach().mean(dim=1, keepdim=True) - fg_floor) / max(fg_span, 1e-6)).clamp(0.0, 1.0)
+            pix_w = 1.0 + float(fg_boost) * fg
+        per_item = _charbonnier_per_item(ps, ts, weight=pix_w)
         total = total + weight * (per_item * q).sum() / q_sum
     return total
 

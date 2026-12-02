@@ -107,6 +107,16 @@ def test_metrics_identical_and_scale_decoupled_loss():
     od = rgb_to_od(x)
     l0 = scale_decoupled_od_loss(od, od, torch.ones(2), w4=1.0, w2=0.7, w1=0.5, interior_crop=6)
     assert float(l0) < 0.005
+    # Verify Beer-Lambert foreground soma weighting emphasizes high-OD soma error over low-OD background error
+    od_bg = torch.full((1, 3, 64, 64), 0.15)
+    od_bg[:, :, 20:44, 20:44] = 0.60  # high-OD soma patch
+    err_fg = od_bg.clone()
+    err_fg[:, :, 24:36, 24:36] -= 0.20  # error inside soma
+    err_bg = od_bg.clone()
+    err_bg[:, :, 8:20, 8:20] -= 0.20    # identical-area error in background
+    l_fg = scale_decoupled_od_loss(err_fg, od_bg, torch.ones(1), w4=0.0, w2=0.0, w1=1.0, interior_crop=4, fg_boost=2.5)
+    l_bg = scale_decoupled_od_loss(err_bg, od_bg, torch.ones(1), w4=0.0, w2=0.0, w1=1.0, interior_crop=4, fg_boost=2.5)
+    assert float(l_fg) > float(l_bg) * 2.0
 
 
 def test_end_to_end_progressive_smoke(tmp_path: Path):
