@@ -164,18 +164,38 @@ def paired_relativistic_d_loss(
     return {"loss": loss / n_scales, "gap": gap / n_scales, "win_rate": win / n_scales}
 
 
+def compute_soma_gate(
+    od_target: Tensor,
+    bg_weight: float = 0.10,
+    od_floor: float = 0.16,
+    od_span: float = 0.25,
+) -> Tensor:
+    """Beer-Lambert spatial soma gate in [bg_weight, 1.0] from target optical density.
+
+    Suppresses adversarial hallucination on pale neuropil background (OD ~ 0.15) while
+    preserving full adversarial sharpening on basophilic cell somata (OD > 0.25).
+    """
+    fg = ((od_target.detach().float().mean(dim=1, keepdim=True) - od_floor) / max(od_span, 1e-6)).clamp(0.0, 1.0)
+    return float(bg_weight) + (1.0 - float(bg_weight)) * fg
+
+
 def paired_relativistic_g_loss(
     real_outputs: list[tuple[Tensor, list[Tensor]]],
     fake_outputs: list[tuple[Tensor, list[Tensor]]],
     fm_weight: float = 2.0,
+    soma_gate: Tensor | None = None,
 ) -> dict[str, Tensor]:
-    """Paired Spatial-Relativistic G loss: softplus(D(PI_i, y_u_i) - D(PI_i, ŷ_i)) + FM."""
+    """Paired Spatial-Relativistic G loss: optional OD soma-gated softplus(D_r - D_f) + FM."""
     n_scales = len(real_outputs)
     adv = fake_outputs[0][0].new_zeros(())
     fm = fake_outputs[0][0].new_zeros(())
     for (r_score, r_feats), (f_score, f_feats) in zip(real_outputs, fake_outputs):
         delta = r_score.detach().float() - f_score.float()
-        adv = adv + F.softplus(delta).mean()
+        if soma_gate is not None:
+            gate = F.adaptive_avg_pool2d(soma_gate.float(), delta.shape[-2:])
+            adv = adv + (F.softplus(delta) * gate).mean()
+        else:
+            adv = adv + F.softplus(delta).mean()
         if fm_weight > 0 and r_feats:
             scale_fm = sum(F.l1_loss(ff.float(), rf.detach().float()) for ff, rf in zip(f_feats, r_feats))
             fm = fm + scale_fm / len(r_feats)

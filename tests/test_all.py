@@ -13,6 +13,7 @@ import torch
 from od_gridreg_rpgan.eval import run_eval
 from od_gridreg_rpgan.losses import (
     _gram_matrix,
+    compute_soma_gate,
     lazy_r1_r2_penalty,
     paired_relativistic_d_loss,
     paired_relativistic_g_loss,
@@ -94,6 +95,14 @@ def test_paired_relativistic_discriminator_and_r1_r2():
     feat = torch.randn(2, 16, 32, 32)
     gram = _gram_matrix(feat)
     assert gram.shape == (2, 16, 16) and torch.isfinite(gram).all()
+    # Verify Beer-Lambert soma gate suppresses background (~0.1) and preserves somata (~1.0)
+    od_sample = torch.full((2, 3, 244, 244), 0.14)
+    od_sample[:, :, 60:180, 60:180] = 0.55
+    gate = compute_soma_gate(od_sample, bg_weight=0.10, od_floor=0.16, od_span=0.25)
+    assert float(gate[:, :, 10, 10].mean()) < 0.12
+    assert float(gate[:, :, 120, 120].mean()) > 0.99
+    g_gated = paired_relativistic_g_loss(r_outs, f_outs, fm_weight=1.0, soma_gate=gate)
+    assert torch.isfinite(g_gated["total"]) and float(g_gated["adv"]) < float(g_res["adv"])
 
 
 def test_metrics_identical_and_scale_decoupled_loss():

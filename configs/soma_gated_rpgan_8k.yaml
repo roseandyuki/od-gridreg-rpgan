@@ -1,0 +1,62 @@
+# Beer-Lambert Soma-Gated RpGAN config (bs16, 8k steps ~ 55 min)
+# Combines OD-GramNet's high SSIM/LPIPS & clean background with targeted adversarial
+# sharpening strictly inside high-OD basophilic cell somata (90% suppressed in empty neuropil).
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  width: 64
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 0.0        # No target warping (eliminates 1px co-drift on aligned data)
+  disc_width: 64
+  disc_scales: 3
+  disc_use_sn: false
+
+loss:
+  interior_crop: 6
+  od_w4: 0.4
+  od_w2: 0.15
+  od_w1_start: 0.30
+  od_w1_end: 0.15             # Keep 1x OD anchor alive during GAN stage to preserve SSIM >= 0.80
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  vgg_gram_layers: [3, 8]
+  vgg_gram_weight: 1.0
+  adv_weight: 0.20            # Gentle soma-gated adversarial sharpening (prevents bubbles & SSIM drop)
+  adv_soma_gate: true
+  adv_bg_weight: 0.10         # 90% suppression of adversarial hallucination on empty neuropil
+  adv_od_floor: 0.16
+  adv_od_span: 0.25
+  fm_weight: 3.0
+  r1_gamma: 0.1
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261203
+  batch_size: 16
+  workers: 4
+  total_steps: 8000
+  stage2_start: 1500          # D-only warmup
+  stage3_start: 2500          # Ramp soma-gated RpGAN + FM
+  adv_ramp_steps: 1000
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 0.0
+  lr_d: 2.0e-4
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2000
+  save_every: 2000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex

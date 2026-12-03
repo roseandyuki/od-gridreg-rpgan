@@ -24,6 +24,7 @@ import yaml
 from .data import PairedNisslDataset
 from .losses import (
     VGGPerceptualLoss,
+    compute_soma_gate,
     lazy_r1_r2_penalty,
     paired_relativistic_d_loss,
     paired_relativistic_g_loss,
@@ -380,11 +381,18 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 with torch.no_grad():
                     r_outs_g = disc(pi_int, real_int)
                 f_outs_g = disc(pi_int, crop_interior(rgb_pred, crop))
-                g_gan = paired_relativistic_g_loss(r_outs_g, f_outs_g, fm_weight=0.0)
-                g_gan_fm = paired_relativistic_g_loss(r_outs_g, f_outs_g, fm_weight=1.0)
-                g_total = g_total + cur_adv * g_gan["adv"] + cur_fm * g_gan_fm["fm"]
+                soma_gate = None
+                if bool(cfg["loss"].get("adv_soma_gate", False)):
+                    soma_gate = compute_soma_gate(
+                        crop_interior(od_target, crop),
+                        bg_weight=float(cfg["loss"].get("adv_bg_weight", 0.10)),
+                        od_floor=float(cfg["loss"].get("adv_od_floor", 0.16)),
+                        od_span=float(cfg["loss"].get("adv_od_span", 0.25)),
+                    )
+                g_gan = paired_relativistic_g_loss(r_outs_g, f_outs_g, fm_weight=1.0, soma_gate=soma_gate)
+                g_total = g_total + cur_adv * g_gan["adv"] + cur_fm * g_gan["fm"]
                 g_adv_val = float(g_gan["adv"].item())
-                g_fm_val = float(g_gan_fm["fm"].item())
+                g_fm_val = float(g_gan["fm"].item())
 
         if not torch.isfinite(g_total):
             raise FloatingPointError(f"Non-finite G loss at step {step}")
