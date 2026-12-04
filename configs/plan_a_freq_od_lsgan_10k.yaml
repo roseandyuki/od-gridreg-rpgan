@@ -1,0 +1,68 @@
+# Plan A: Frequency-Decoupled Beer-Lambert OD-LSGAN (GroupNorm pix2pixHD redesign, 10k steps)
+# Architecture: GroupNorm ResNet GlobalGenerator (no 256x256 U-Net skip) + Beer-Lambert OD head
+# Frequency decoupling:
+#   - Low-freq OD (4x, 2x, Gaussian low-pass sigma=3.0px at 1x) locked by OD Charbonnier -> high SSIM & zero drift
+#   - Mid/high-freq soma rims & inter-nuclear clefts -> Multi-scale LSGAN + FM (lambda=10) + VGG + Green-Morph
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  arch: resnet_od
+  width: 64
+  res_blocks: 9
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 0.0
+  disc_width: 64
+  disc_scales: 3
+  disc_use_sn: true           # Spectral Norm stabilizes LSGAN across all 10k steps
+
+loss:
+  interior_crop: 6
+  gan_type: lsgan
+  od_w4: 0.4
+  od_w2: 0.20
+  od_w1_start: 0.35
+  od_w1_end: 0.25             # Applied to low-pass OD (sigma=3.0px), never fights high-freq cell rims
+  od_lowpass_sigma: 3.0
+  morph_weight: 0.25
+  morph_log_sigmas: [1.5, 2.5, 4.0]
+  morph_grad_weight: 1.0
+  morph_log_weight: 1.0
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  vgg_gram_layers: [3, 8]
+  vgg_gram_weight: 0.5
+  adv_weight: 0.5
+  fm_weight: 10.0             # pix2pixHD multi-scale Feature Matching ratio
+  r1_gamma: 0.0
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261204
+  batch_size: 16
+  workers: 4
+  total_steps: 10000
+  stage2_start: 1000          # Brief D warmup on aligned GT
+  stage3_start: 1500          # Ramp LSGAN + FM over 1000 steps
+  adv_ramp_steps: 1000
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 0.0
+  lr_d: 2.0e-4
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2000
+  save_every: 2000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex

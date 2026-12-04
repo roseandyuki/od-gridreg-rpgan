@@ -14,7 +14,10 @@ from od_gridreg_rpgan.eval import run_eval
 from od_gridreg_rpgan.losses import (
     _gram_matrix,
     compute_soma_gate,
+    green_channel_morphology_loss,
     lazy_r1_r2_penalty,
+    lsgan_d_loss,
+    lsgan_g_loss,
     paired_relativistic_d_loss,
     paired_relativistic_g_loss,
     registration_loss,
@@ -25,6 +28,8 @@ from od_gridreg_rpgan.models import (
     ControlGridRegistrar,
     MultiScaleRelativisticDiscriminator,
     ODNisslGenerator,
+    ODResNetGenerator,
+    build_generator,
 )
 from od_gridreg_rpgan.physics import crop_interior, od_to_rgb, rgb_to_od
 from od_gridreg_rpgan.train import load_config, train
@@ -180,3 +185,98 @@ def test_end_to_end_progressive_smoke(tmp_path: Path):
     assert eval_res["count"] == 2
     assert any((eval_dir / "figures").glob("zoom3x_*.png"))
     assert any((eval_dir / "figures").glob("zoom6x_*.png"))
+
+
+def test_resnet_od_green_morph_lowpass_and_lsgan():
+    gen = ODResNetGenerator(in_channels=3, width=16, n_blocks=2, context_mode="none")
+    pi = torch.rand(2, 3, 256, 256)
+    out = gen(pi)
+    assert out["rgb"].shape == (2, 3, 256, 256)
+    assert out["od"].shape == (2, 3, 256, 256)
+    assert 0.78 < float(out["rgb"].detach().mean()) < 0.90
+    out["od"].mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in gen.parameters())
+
+    # Factory backward compatibility
+    assert isinstance(build_generator({"model": {"width": 8, "context_mode": "none"}}), ODNisslGenerator)
+    assert isinstance(build_generator({"model": {"arch": "resnet_od", "width": 8, "res_blocks": 2, "context_mode": "none"}}), ODResNetGenerator)
+
+    # Green-channel morphology loss: zero on identical, positive + finite grad on perturbed
+    od_gt = torch.rand(2, 3, 64, 64).clamp(0.1, 0.8)
+    assert float(green_channel_morphology_loss(od_gt, od_gt, interior_crop=4)) < 1e-6
+    od_p = (od_gt + 0.05 * torch.randn_like(od_gt)).detach().requires_grad_(True)
+    ml = green_channel_morphology_loss(od_p, od_gt, interior_crop=4)
+    assert float(ml) > 0.0
+    ml.backward()
+    assert od_p.grad is not None and torch.isfinite(od_p.grad).all()
+
+    # Low-pass OD anchor suppresses high-frequency checkerboard penalty vs raw 1x OD
+    od_base = torch.full((1, 3, 64, 64), 0.30)
+    grid_y, grid_x = torch.meshgrid(torch.arange(64), torch.arange(64), indexing="ij")
+    checker = ((grid_x + grid_y) % 2).float().view(1, 1, 64, 64) * 0.20 - 0.10
+    od_hf = od_base + checker
+    l_raw = scale_decoupled_od_loss(od_hf, od_base, torch.ones(1), w4=0.0, w2=0.0, w1=1.0, interior_crop=4, lowpass_sigma=0.0)
+    l_lp = scale_decoupled_od_loss(od_hf, od_base, torch.ones(1), w4=0.0, w2=0.0, w1=1.0, interior_crop=4, lowpass_sigma=3.0)
+    assert float(l_lp) < float(l_raw) * 0.15
+
+    # LSGAN losses
+    disc = MultiScaleRelativisticDiscriminator(in_channels=6, width=8, scales=3, use_sn=True)
+    pi_d = torch.rand(2, 3, 128, 128)
+    real_d = torch.rand(2, 3, 128, 128)
+    fake_d = torch.rand(2, 3, 128, 128, requires_grad=True)
+    r_outs = disc(pi_d, real_d)
+    f_outs = disc(pi_d, fake_d)
+    d_ls = lsgan_d_loss(r_outs, f_outs)
+    g_ls = lsgan_g_loss(r_outs, f_outs, fm_weight=10.0)
+    assert torch.isfinite(d_ls["loss"]) and torch.isfinite(g_ls["total"])
+    g_ls["total"].backward()
+    assert fake_d.grad is not None and torch.isfinite(fake_d.grad).all()
+
+
+def test_plan_a_and_plan_b_configs_smoke(tmp_path: Path):
+    """End-to-end smoke test for both Plan A (Freq-OD-LSGAN) and Plan B (Non-GAN Morph)."""
+    ds_root = tmp_path / "synth_ab"
+    for split in ("train", "val", "test"):
+        (ds_root / f"{split}_PI").mkdir(parents=True)
+        (ds_root / f"{split}_Nissl").mkdir(parents=True)
+
+    rows = []
+    rng = np.random.default_rng(7)
+    for split, count in (("train", 4), ("val", 2), ("test", 2)):
+        for i in range(count):
+            fn = f"02_x{i*128:05d}_y00000.tif"
+            tifffile.imwrite(ds_root / f"{split}_PI" / fn, rng.integers(0, 255, size=(256, 256), dtype=np.uint8))
+            tifffile.imwrite(ds_root / f"{split}_Nissl" / fn, rng.integers(60, 230, size=(256, 256, 3), dtype=np.uint8))
+            rows.append({"split": split, "pair": "02", "x": i * 128, "y": 0, "ncc_final": 0.85, "filename": fn})
+    with (ds_root / "manifest.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["split", "pair", "x", "y", "ncc_final", "filename"])
+        w.writeheader()
+        w.writerows(rows)
+
+    cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    for name in ("plan_b_nongan_morph_10k.yaml", "plan_a_freq_od_lsgan_10k.yaml"):
+        cfg = load_config(cfg_dir / name)
+        cfg["data"]["use_context"] = False
+        cfg["model"]["width"] = 8
+        cfg["model"]["res_blocks"] = 2
+        cfg["model"]["disc_width"] = 8
+        cfg["loss"]["vgg_weight"] = 0.0
+        cfg["train"]["batch_size"] = 2
+        cfg["train"]["workers"] = 0
+        cfg["train"]["total_steps"] = 4
+        if "plan_a" in name:
+            cfg["train"]["stage2_start"] = 2
+            cfg["train"]["stage3_start"] = 3
+            cfg["train"]["adv_ramp_steps"] = 2
+        cfg["train"]["log_every"] = 2
+        cfg["train"]["val_every"] = 4
+        cfg["train"]["save_every"] = 4
+        cfg["train"]["precision"] = "fp32"
+
+        out_dir = tmp_path / name.replace(".yaml", "")
+        val_m = train(cfg, ds_root, None, None, None, out_dir, device_str="cpu")
+        assert (out_dir / "DONE").is_file()
+        assert "ssim" in val_m
+        ev_dir = tmp_path / (name.replace(".yaml", "") + "_eval")
+        ev = run_eval(out_dir / "ckpt_00004.pt", ds_root, None, "test", None, ev_dir, batch_size=2, device_str="cpu")
+        assert ev["count"] == 2

@@ -202,6 +202,147 @@ class ODNisslGenerator(nn.Module):
         return {"rgb": rgb, "od": od}
 
 
+class _ResNetBlockGN(nn.Module):
+    """Reflection-padded ResNet block with GroupNorm + SiLU (tile-shift invariant)."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(channels, channels, 3, padding=0),
+            _gn(channels),
+            nn.SiLU(inplace=True),
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(channels, channels, 3, padding=0),
+            _gn(channels),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.block(x)
+
+
+class ODResNetGenerator(nn.Module):
+    """GroupNorm ResNet GlobalGenerator (no 256x256 U-Net skip) with Beer-Lambert OD head.
+
+    Eliminates full-resolution skip anchoring to PI nuclear cores (which shrinks Nissl somata)
+    and replaces InstanceNorm2d with GroupNorm for seamless whole-brain 3D fMOST tiling.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        width: int = 64,
+        n_blocks: int = 9,
+        context_mode: str = "pooled",
+    ):
+        super().__init__()
+        if context_mode not in {"pooled", "none"}:
+            raise ValueError(f"Unsupported context_mode: {context_mode}")
+        self.context_mode = context_mode
+        self.use_context = context_mode == "pooled"
+
+        # 256x256 stem (7x7 reflection pad, pix2pixHD-style)
+        self.stem = nn.Sequential(
+            nn.ReflectionPad2d(3),
+            nn.Conv2d(in_channels, width, 7, padding=0),
+            _gn(width),
+            nn.SiLU(inplace=True),
+        )
+        # 256 -> 128 -> 64 (width -> 2*width -> 4*width)
+        self.down1 = nn.Sequential(
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(width, width * 2, 3, stride=2, padding=0),
+            _gn(width * 2),
+            nn.SiLU(inplace=True),
+        )
+        self.down2 = nn.Sequential(
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(width * 2, width * 4, 3, stride=2, padding=0),
+            _gn(width * 4),
+            nn.SiLU(inplace=True),
+        )
+
+        if self.use_context:
+            self.context = ContextEncoder(max(16, width // 2))
+            ctx_c = max(16, width // 2) * 2
+            self.gate64 = ContextGate(width * 4, ctx_c)
+
+        self.res_blocks = nn.Sequential(*[_ResNetBlockGN(width * 4) for _ in range(n_blocks)])
+
+        # Anti-aliased bilinear upsampling + Conv3x3 (zero ConvTranspose checkerboard)
+        self.up1 = nn.Sequential(
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(width * 4, width * 2, 3, padding=0),
+            _gn(width * 2),
+            nn.SiLU(inplace=True),
+        )
+        self.up2 = nn.Sequential(
+            nn.ReflectionPad2d(1),
+            nn.Conv2d(width * 2, width, 3, padding=0),
+            _gn(width),
+            nn.SiLU(inplace=True),
+        )
+
+        # Beer-Lambert Optical Density head: OD = softplus(z) >= 0, RGB = exp(-OD)
+        self.od_head = nn.Sequential(
+            nn.ReflectionPad2d(3),
+            nn.Conv2d(width, 3, 7, padding=0),
+        )
+        nn.init.normal_(self.od_head[-1].weight, mean=0.0, std=0.01)
+        nn.init.constant_(self.od_head[-1].bias, -1.7)
+
+    def forward(
+        self,
+        pi: Tensor,
+        region: Tensor | None = None,
+        global_view: Tensor | None = None,
+        xy: Tensor | None = None,
+        region_bounds: Tensor | None = None,
+        slide_hw: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        h = self.stem(pi)
+        h = self.down1(h)
+        h = self.down2(h)
+
+        if self.use_context and region is not None and global_view is not None:
+            gf = self.context(global_view)
+            rf = self.context(region)
+            full_bounds = torch.stack(
+                (torch.zeros_like(slide_hw[:, 1]), torch.zeros_like(slide_hw[:, 0]),
+                 slide_hw[:, 1], slide_hw[:, 0]),
+                dim=1,
+            )
+            g_vec = _query_pooled_field(gf, full_bounds, xy, (16, 16))
+            r_vec = _query_pooled_field(rf, region_bounds, xy, (16, 16))
+            h = self.gate64(h, g_vec, r_vec)
+
+        h = self.res_blocks(h)
+        h = self.up1(F.interpolate(h, scale_factor=2, mode="bilinear", align_corners=False))
+        h = self.up2(F.interpolate(h, scale_factor=2, mode="bilinear", align_corners=False))
+
+        od = F.softplus(self.od_head(h).float())
+        rgb = od_to_rgb(od)
+        return {"rgb": rgb, "od": od}
+
+
+def build_generator(cfg: dict, context_mode: str | None = None) -> nn.Module:
+    """Instantiate generator from config['model'] (backward compatible with unet_od)."""
+    mcfg = cfg["model"]
+    arch = str(mcfg.get("arch", "unet_od")).lower()
+    width = int(mcfg["width"])
+    cmode = context_mode if context_mode is not None else str(mcfg.get("context_mode", "pooled"))
+    if arch == "unet_od":
+        return ODNisslGenerator(in_channels=3, width=width, context_mode=cmode)
+    if arch == "resnet_od":
+        return ODResNetGenerator(
+            in_channels=3,
+            width=width,
+            n_blocks=int(mcfg.get("res_blocks", 9)),
+            context_mode=cmode,
+        )
+    raise ValueError(f"Unsupported generator arch: {arch}")
+
+
 class ControlGridRegistrar(nn.Module):
     """Training-only 8x8 control-grid registration head (32px spacing > neuron diameter).
 

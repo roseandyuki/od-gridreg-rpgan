@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from .data import PairedNisslDataset
 from .metrics import OfflineLPIPS, compute_all_metrics
-from .models import MultiScaleRelativisticDiscriminator, ODNisslGenerator
+from .models import MultiScaleRelativisticDiscriminator, build_generator
 from .train import evaluate_split
 
 
@@ -62,10 +62,7 @@ def run_eval(checkpoint: Path, dataset: Path, slides: Path | None, split: str,
     cfg = ckpt["config"]
     use_context = cfg["model"]["context_mode"] == "pooled" and slides is not None
 
-    gen = ODNisslGenerator(
-        in_channels=3, width=int(cfg["model"]["width"]),
-        context_mode="pooled" if use_context else "none",
-    ).to(device)
+    gen = build_generator(cfg, context_mode="pooled" if use_context else "none").to(device)
     gen.load_state_dict(ckpt.get("ema_generator", ckpt["generator"]))
     gen.eval()
 

@@ -25,14 +25,17 @@ from .data import PairedNisslDataset
 from .losses import (
     VGGPerceptualLoss,
     compute_soma_gate,
+    green_channel_morphology_loss,
     lazy_r1_r2_penalty,
+    lsgan_d_loss,
+    lsgan_g_loss,
     paired_relativistic_d_loss,
     paired_relativistic_g_loss,
     registration_loss,
     scale_decoupled_od_loss,
 )
 from .metrics import OfflineLPIPS, compute_all_metrics
-from .models import ControlGridRegistrar, MultiScaleRelativisticDiscriminator, ODNisslGenerator
+from .models import ControlGridRegistrar, MultiScaleRelativisticDiscriminator, ODNisslGenerator, build_generator
 from .physics import crop_interior, rgb_to_od
 
 
@@ -208,7 +211,7 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
     val_loader = DataLoader(val_ds, batch_size=bsz, shuffle=False,
                             num_workers=workers, pin_memory=(device.type == "cuda"))
 
-    gen = ODNisslGenerator(in_channels=3, width=int(cfg["model"]["width"]), context_mode=context_mode).to(device)
+    gen = build_generator(cfg, context_mode=context_mode).to(device)
     reg = ControlGridRegistrar(
         grid_size=int(cfg["model"]["reg_grid_size"]),
         max_disp_px=float(cfg["model"]["reg_max_disp_px"]),
@@ -327,7 +330,8 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
             rgb_target = rgb_gt
             od_target = od_gt
 
-        # 3) Optional Stage 2+: Update Paired Spatial-Relativistic Discriminator D
+        # 3) Optional Stage 2+: Update Discriminator D (RpGAN or LSGAN)
+        gan_type = str(cfg["loss"].get("gan_type", "rpgan")).lower()
         d_loss_val = d_gap_val = d_win_val = r12_val = 0.0
         pi_int = crop_interior(inputs["pi"], crop)
         real_int = crop_interior(rgb_target, crop)
@@ -339,7 +343,7 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
             with torch.amp.autocast(device_type=device.type, enabled=amp, dtype=amp_dtype):
                 r_outs = disc(pi_int, real_int)
                 f_outs = disc(pi_int, fake_int_det)
-                d_res = paired_relativistic_d_loss(r_outs, f_outs)
+                d_res = lsgan_d_loss(r_outs, f_outs) if gan_type == "lsgan" else paired_relativistic_d_loss(r_outs, f_outs)
                 d_total = d_res["loss"]
             if float(cfg["loss"]["r1_gamma"]) > 0 and (step % int(cfg["loss"]["r1_every"]) == 0):
                 r12 = lazy_r1_r2_penalty(disc, pi_int, real_int, fake_int_det)
@@ -366,8 +370,21 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 fg_boost=float(cfg["loss"].get("od_fg_boost", 0.0)),
                 fg_floor=float(cfg["loss"].get("od_fg_floor", 0.18)),
                 fg_span=float(cfg["loss"].get("od_fg_span", 0.35)),
+                lowpass_sigma=float(cfg["loss"].get("od_lowpass_sigma", 0.0)),
             )
             g_total = od_loss
+            morph_val = 0.0
+            morph_w = float(cfg["loss"].get("morph_weight", 0.0))
+            if morph_w > 0:
+                m_loss = green_channel_morphology_loss(
+                    od_pred, od_target,
+                    interior_crop=crop,
+                    log_sigmas=cfg["loss"].get("morph_log_sigmas", [1.5, 2.5, 4.0]),
+                    grad_weight=float(cfg["loss"].get("morph_grad_weight", 1.0)),
+                    log_weight=float(cfg["loss"].get("morph_log_weight", 1.0)),
+                )
+                g_total = g_total + morph_w * m_loss
+                morph_val = float(m_loss.item())
             vgg_val = 0.0
             if vgg is not None:
                 v_loss = vgg(rgb_pred, rgb_target, interior_crop=crop)
@@ -381,15 +398,18 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 with torch.no_grad():
                     r_outs_g = disc(pi_int, real_int)
                 f_outs_g = disc(pi_int, crop_interior(rgb_pred, crop))
-                soma_gate = None
-                if bool(cfg["loss"].get("adv_soma_gate", False)):
-                    soma_gate = compute_soma_gate(
-                        crop_interior(od_target, crop),
-                        bg_weight=float(cfg["loss"].get("adv_bg_weight", 0.10)),
-                        od_floor=float(cfg["loss"].get("adv_od_floor", 0.16)),
-                        od_span=float(cfg["loss"].get("adv_od_span", 0.25)),
-                    )
-                g_gan = paired_relativistic_g_loss(r_outs_g, f_outs_g, fm_weight=1.0, soma_gate=soma_gate)
+                if gan_type == "lsgan":
+                    g_gan = lsgan_g_loss(r_outs_g, f_outs_g, fm_weight=1.0)
+                else:
+                    soma_gate = None
+                    if bool(cfg["loss"].get("adv_soma_gate", False)):
+                        soma_gate = compute_soma_gate(
+                            crop_interior(od_target, crop),
+                            bg_weight=float(cfg["loss"].get("adv_bg_weight", 0.10)),
+                            od_floor=float(cfg["loss"].get("adv_od_floor", 0.16)),
+                            od_span=float(cfg["loss"].get("adv_od_span", 0.25)),
+                        )
+                    g_gan = paired_relativistic_g_loss(r_outs_g, f_outs_g, fm_weight=1.0, soma_gate=soma_gate)
                 g_total = g_total + cur_adv * g_gan["adv"] + cur_fm * g_gan["fm"]
                 g_adv_val = float(g_gan["adv"].item())
                 g_fm_val = float(g_gan["fm"].item())
@@ -410,6 +430,7 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 "stage": 3 if use_g_adv else (2 if use_reg else 1),
                 "lr_g": lr_now,
                 "od_loss": float(od_loss.item()),
+                "morph": morph_val,
                 "vgg": vgg_val,
                 "g_adv": g_adv_val,
                 "fm": g_fm_val,
@@ -426,7 +447,7 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
                 f.write(json.dumps(rec) + "\n")
             print(
                 f"[step {step:5d}/{total_steps} S{rec['stage']}] "
-                f"od={rec['od_loss']:.4f} vgg={vgg_val:.4f} adv={g_adv_val:.4f} fm={g_fm_val:.4f} | "
+                f"od={rec['od_loss']:.4f} morph={morph_val:.4f} vgg={vgg_val:.4f} adv={g_adv_val:.4f} fm={g_fm_val:.4f} | "
                 f"d={d_loss_val:.4f} gap={d_gap_val:+.3f} win={d_win_val:.3f} | "
                 f"u_hi={u_hi_mean:.2f} u_lo={u_lo_mean:.2f}px ({elapsed:.0f}s)",
                 flush=True,

@@ -25,6 +25,27 @@ def _charbonnier_per_item(pred: Tensor, target: Tensor, eps: float = 1e-6, weigh
     return (err * w).sum(dim=(1, 2, 3)) / (w.sum(dim=(1, 2, 3)) * err.shape[1]).clamp_min(1.0)
 
 
+def _gaussian_kernel_1d(sigma: float, device: torch.device, dtype: torch.dtype) -> Tensor:
+    radius = max(1, int(round(3.0 * float(sigma))))
+    x = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
+    k = torch.exp(-0.5 * (x / max(float(sigma), 1e-6)).square())
+    return k / k.sum()
+
+
+def _gaussian_blur2d(x: Tensor, sigma: float) -> Tensor:
+    if sigma <= 0:
+        return x
+    c = x.shape[1]
+    k1d = _gaussian_kernel_1d(sigma, x.device, x.dtype)
+    r = k1d.numel() // 2
+    kh = k1d.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    kv = k1d.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    y = F.pad(x, (r, r, r, r), mode="reflect")
+    y = F.conv2d(y, kh, groups=c)
+    y = F.conv2d(y, kv, groups=c)
+    return y
+
+
 def scale_decoupled_od_loss(
     od_pred: Tensor,
     od_target: Tensor,
@@ -36,11 +57,12 @@ def scale_decoupled_od_loss(
     fg_boost: float = 0.0,
     fg_floor: float = 0.18,
     fg_span: float = 0.35,
+    lowpass_sigma: float = 0.0,
 ) -> Tensor:
     """Multi-scale OD Charbonnier loss: strong 4x/2x structure lock + annealed 1x pixel term.
 
-    When fg_boost > 0, upweights high-OD basophilic soma pixels relative to pale neuropil
-    background purely from Beer-Lambert target optical density (zero external segmentation).
+    When lowpass_sigma > 0, the 1x term is applied to Gaussian-smoothed OD (frequency-decoupled
+    low-pass anchor), locking SSIM/background tone without suppressing high-frequency soma rims.
     """
     p = crop_interior(od_pred.float(), interior_crop)
     t = crop_interior(od_target.float(), interior_crop)
@@ -50,14 +72,61 @@ def scale_decoupled_od_loss(
     for weight, scale in ((w1, 1), (w2, 2), (w4, 4)):
         if weight <= 0:
             continue
-        ps = F.avg_pool2d(p, scale) if scale > 1 else p
-        ts = F.avg_pool2d(t, scale) if scale > 1 else t
+        if scale > 1:
+            ps = F.avg_pool2d(p, scale)
+            ts = F.avg_pool2d(t, scale)
+        elif lowpass_sigma > 0:
+            ps = _gaussian_blur2d(p, lowpass_sigma)
+            ts = _gaussian_blur2d(t, lowpass_sigma)
+        else:
+            ps, ts = p, t
         pix_w = None
         if fg_boost > 0:
             fg = ((ts.detach().mean(dim=1, keepdim=True) - fg_floor) / max(fg_span, 1e-6)).clamp(0.0, 1.0)
             pix_w = 1.0 + float(fg_boost) * fg
         per_item = _charbonnier_per_item(ps, ts, weight=pix_w)
         total = total + weight * (per_item * q).sum() / q_sum
+    return total
+
+
+def green_channel_morphology_loss(
+    od_pred: Tensor,
+    od_target: Tensor,
+    interior_crop: int = 6,
+    log_sigmas: tuple[float, ...] | list[float] = (1.5, 2.5, 4.0),
+    grad_weight: float = 1.0,
+    log_weight: float = 1.0,
+) -> Tensor:
+    """Physics-aligned green-channel OD morphology loss (Scharr gradients + scale-normalized LoG).
+
+    Cresyl Violet absorbs maximally in the green channel (index 1). Matching multi-scale LoG
+    (sigma=1.5..4.0 px -> 6..10 um somata at 0.67 um/px) and Scharr gradients directly preserves
+    full cytoplasmic soma diameter and inter-nuclear cleft sharpness without any external NN.
+    """
+    pg = crop_interior(od_pred.float()[:, 1:2], interior_crop)
+    tg = crop_interior(od_target.float()[:, 1:2], interior_crop).detach()
+    total = pg.new_zeros(())
+
+    if grad_weight > 0:
+        kx = pg.new_tensor([[-3.0, 0.0, 3.0], [-10.0, 0.0, 10.0], [-3.0, 0.0, 3.0]]).view(1, 1, 3, 3) / 16.0
+        ky = kx.transpose(-2, -1)
+        pp = F.pad(pg, (1, 1, 1, 1), mode="reflect")
+        tp = F.pad(tg, (1, 1, 1, 1), mode="reflect")
+        grad_loss = F.l1_loss(F.conv2d(pp, kx), F.conv2d(tp, kx)) + F.l1_loss(F.conv2d(pp, ky), F.conv2d(tp, ky))
+        total = total + float(grad_weight) * grad_loss
+
+    if log_weight > 0 and log_sigmas:
+        lap = pg.new_tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]]).view(1, 1, 3, 3)
+        log_sum = pg.new_zeros(())
+        for sigma in log_sigmas:
+            s = float(sigma)
+            p_blur = _gaussian_blur2d(pg, s)
+            t_blur = _gaussian_blur2d(tg, s)
+            p_log = (s * s) * F.conv2d(F.pad(p_blur, (1, 1, 1, 1), mode="reflect"), lap)
+            t_log = (s * s) * F.conv2d(F.pad(t_blur, (1, 1, 1, 1), mode="reflect"), lap)
+            log_sum = log_sum + F.l1_loss(p_log, t_log)
+        total = total + float(log_weight) * (log_sum / len(log_sigmas))
+
     return total
 
 
@@ -196,6 +265,44 @@ def paired_relativistic_g_loss(
             adv = adv + (F.softplus(delta) * gate).mean()
         else:
             adv = adv + F.softplus(delta).mean()
+        if fm_weight > 0 and r_feats:
+            scale_fm = sum(F.l1_loss(ff.float(), rf.detach().float()) for ff, rf in zip(f_feats, r_feats))
+            fm = fm + scale_fm / len(r_feats)
+    adv = adv / n_scales
+    fm = fm / n_scales
+    return {"adv": adv, "fm": fm, "total": adv + fm_weight * fm}
+
+
+def lsgan_d_loss(
+    real_outputs: list[tuple[Tensor, list[Tensor]]],
+    fake_outputs: list[tuple[Tensor, list[Tensor]]],
+) -> dict[str, Tensor]:
+    """Multi-scale LSGAN D loss (pix2pixHD): 0.5 * ((D(real)-1)^2 + D(fake)^2)."""
+    n_scales = len(real_outputs)
+    loss = real_outputs[0][0].new_zeros(())
+    gap = real_outputs[0][0].new_zeros(())
+    win = real_outputs[0][0].new_zeros(())
+    for (r_score, _), (f_score, _) in zip(real_outputs, fake_outputs):
+        rf = r_score.float()
+        ff = f_score.float()
+        loss = loss + 0.5 * ((rf - 1.0).square().mean() + ff.square().mean())
+        delta = rf.detach() - ff.detach()
+        gap = gap + delta.mean()
+        win = win + (delta > 0).float().mean()
+    return {"loss": loss / n_scales, "gap": gap / n_scales, "win_rate": win / n_scales}
+
+
+def lsgan_g_loss(
+    real_outputs: list[tuple[Tensor, list[Tensor]]],
+    fake_outputs: list[tuple[Tensor, list[Tensor]]],
+    fm_weight: float = 10.0,
+) -> dict[str, Tensor]:
+    """Multi-scale LSGAN G loss + pix2pixHD multi-scale discriminator Feature Matching."""
+    n_scales = len(real_outputs)
+    adv = fake_outputs[0][0].new_zeros(())
+    fm = fake_outputs[0][0].new_zeros(())
+    for (_, r_feats), (f_score, f_feats) in zip(real_outputs, fake_outputs):
+        adv = adv + 0.5 * (f_score.float() - 1.0).square().mean()
         if fm_weight > 0 and r_feats:
             scale_fm = sum(F.l1_loss(ff.float(), rf.detach().float()) for ff, rf in zip(f_feats, r_feats))
             fm = fm + scale_fm / len(r_feats)
