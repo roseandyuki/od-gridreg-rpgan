@@ -1,0 +1,68 @@
+# OD-MorphGramNet (Pure Non-GAN ODNisslGenerator + Green-Channel Multi-Scale Morphology + VGG-Gram, 8k steps)
+# Builds directly on our strongest architecture (ODNisslGenerator with 256x256 full-res skip + GroupNorm + Beer-Lambert OD)
+# which already achieved LPIPS=0.1604, SSIM=0.8092, Pair-F1=0.620, Pair-PQ=0.460 at only 2k steps,
+# and adds:
+#   1) Physics-aligned Green-Channel OD Morphology loss (multi-scale LoG sigma=1.5/2.5/4.0 + Scharr gradient)
+#      to restore full cytoplasmic soma diameter (~7.33 um) and dense inter-nuclear clefts without GAN;
+#   2) Full convergence to 8,000 steps (~3.5 epochs) with zero GAN / zero R overhead.
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  arch: unet_od
+  width: 64
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 0.0
+  disc_width: 64
+  disc_scales: 3
+  disc_use_sn: false
+
+loss:
+  interior_crop: 6
+  od_w4: 0.4
+  od_w2: 0.10
+  od_w1_start: 0.25
+  od_w1_end: 0.25
+  od_lowpass_sigma: 0.0
+  morph_weight: 0.4
+  morph_log_sigmas: [1.5, 2.5, 4.0]
+  morph_grad_weight: 1.0
+  morph_log_weight: 1.0
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  vgg_gram_layers: [3, 8]
+  vgg_gram_weight: 1.0
+  adv_weight: 0.0
+  fm_weight: 0.0
+  r1_gamma: 0.0
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261204
+  batch_size: 16
+  workers: 4
+  total_steps: 8000
+  stage2_start: 999999        # Pure non-GAN: D and R never activate
+  stage3_start: 999999
+  adv_ramp_steps: 1000
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 0.0
+  lr_d: 0.0
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2000
+  save_every: 2000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex
