@@ -1,0 +1,62 @@
+# Pure OD-GramNet 8k (~3.5 epochs, bs16) — ZERO GAN, ZERO GridReg, ZERO Morph
+# Identical loss & architecture to od_gram_only 2k (our strongest non-GAN model: LPIPS=0.1604,
+# SSIM=0.8092, Count Bias=+4.2%, Pair-F1=0.620, Pair-PQ=0.460), now trained to full multi-epoch
+# convergence (2k / 4k / 6k / 8k) on all 36,924 training tiles.
+
+data:
+  region_um: 1300.0
+  pi_gain_jitter: 0.02
+  use_context: true
+
+model:
+  arch: unet_od
+  width: 64
+  context_mode: pooled
+  reg_grid_size: 8
+  reg_max_disp_px: 0.0
+  disc_width: 64
+  disc_scales: 3
+  disc_use_sn: false
+
+loss:
+  interior_crop: 6
+  od_w4: 0.4
+  od_w2: 0.10
+  od_w1_start: 0.30
+  od_w1_end: 0.30
+  od_lowpass_sigma: 0.0
+  morph_weight: 0.0
+  vgg_weight: 0.8
+  vgg_layers: [3, 8, 17, 20]
+  vgg_gram_layers: [3, 8]
+  vgg_gram_weight: 1.0
+  adv_weight: 0.0
+  fm_weight: 0.0
+  r1_gamma: 0.0
+  r1_every: 16
+  reg_mag_weight: 0.001
+  reg_tv_weight: 0.005
+
+train:
+  seed: 20261130
+  batch_size: 16
+  workers: 4
+  total_steps: 8000           # ~3.47 epochs on 36,924 tiles
+  stage2_start: 999999        # Pure non-GAN: D and R never activate
+  stage3_start: 999999
+  adv_ramp_steps: 1000
+  lr_g: 2.0e-4
+  lr_g_min: 2.0e-5
+  lr_r: 0.0
+  lr_d: 0.0
+  g_d_ratio: 1
+  grad_clip: 2.0
+  ema_decay: 0.999
+  precision: bf16
+  log_every: 200
+  val_every: 2000
+  save_every: 2000
+
+eval:
+  lpips_enabled: true
+  lpips_net: alex
