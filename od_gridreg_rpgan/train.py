@@ -361,8 +361,11 @@ def train(cfg: dict, dataset: Path, slides: Path | None, vgg_weights: Path | Non
         # 4) Update Generator G
         opt_g.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, enabled=amp, dtype=amp_dtype):
+            out_mode = str(cfg["model"].get("output_mode", "od")).lower()
+            recon_pred = rgb_pred if out_mode == "rgb" else od_pred
+            recon_target = rgb_target if out_mode == "rgb" else od_target
             od_loss = scale_decoupled_od_loss(
-                od_pred, od_target, quality,
+                recon_pred, recon_target, quality,
                 w4=float(cfg["loss"]["od_w4"]),
                 w2=float(cfg["loss"]["od_w2"]),
                 w1=cur_w1,

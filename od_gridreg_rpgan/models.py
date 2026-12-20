@@ -20,7 +20,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.nn.utils.parametrizations import spectral_norm
 
-from .physics import od_to_rgb
+from .physics import od_to_rgb, rgb_to_od
 
 
 def _gn(channels: int) -> nn.GroupNorm:
@@ -122,11 +122,14 @@ def _query_pooled_field(field: Tensor, bounds: Tensor, target_xy: Tensor, output
 class ODNisslGenerator(nn.Module):
     """Full-res edge-preserving U-Net predicting Beer-Lambert Optical Density."""
 
-    def __init__(self, in_channels: int = 3, width: int = 64, context_mode: str = "pooled"):
+    def __init__(self, in_channels: int = 3, width: int = 64, context_mode: str = "pooled", output_mode: str = "od"):
         super().__init__()
         if context_mode not in {"pooled", "none"}:
             raise ValueError(f"Unsupported context_mode: {context_mode}")
+        if output_mode not in {"od", "rgb"}:
+            raise ValueError(f"Unsupported output_mode: {output_mode}")
         self.context_mode = context_mode
+        self.output_mode = output_mode
         self.use_context = context_mode == "pooled"
 
         # Full-resolution 256x256 stem + 2 ResBlocks BEFORE first downsampling
@@ -154,11 +157,11 @@ class ODNisslGenerator(nn.Module):
         self.dec1 = nn.Sequential(CleanResBlock(width * 2 + width, width), CleanResBlock(width, width))
         self.dec0 = nn.Sequential(CleanResBlock(width + width, width), CleanResBlock(width, width))
 
-        # Beer-Lambert Optical Density output head: OD = softplus(z) >= 0, RGB = exp(-OD)
-        # Bias initialized to -1.7 -> softplus(-1.7) ≈ 0.168 -> exp(-0.168) ≈ 0.845 (Nissl background)
+        # Output head: Beer-Lambert OD (default) or linear RGB sigmoid (ablation w/o OD)
+        # Bias initialized to -1.7 (OD) or +1.7 (RGB) so initial RGB ≈ 0.845 (Nissl background)
         self.od_head = nn.Conv2d(width, 3, 3, padding=1)
         nn.init.normal_(self.od_head.weight, mean=0.0, std=0.01)
-        nn.init.constant_(self.od_head.bias, -1.7)
+        nn.init.constant_(self.od_head.bias, -1.7 if output_mode == "od" else 1.7)
 
     def forward(
         self,
@@ -197,8 +200,12 @@ class ODNisslGenerator(nn.Module):
         d1 = self.dec1(torch.cat((F.interpolate(d2, scale_factor=2, mode="bilinear", align_corners=False), s1), dim=1))
         d0 = self.dec0(torch.cat((F.interpolate(d1, scale_factor=2, mode="bilinear", align_corners=False), s0), dim=1))
 
-        od = F.softplus(self.od_head(d0).float())
-        rgb = od_to_rgb(od)
+        if self.output_mode == "rgb":
+            rgb = torch.sigmoid(self.od_head(d0).float())
+            od = rgb_to_od(rgb)
+        else:
+            od = F.softplus(self.od_head(d0).float())
+            rgb = od_to_rgb(od)
         return {"rgb": rgb, "od": od}
 
 
@@ -332,7 +339,12 @@ def build_generator(cfg: dict, context_mode: str | None = None) -> nn.Module:
     width = int(mcfg["width"])
     cmode = context_mode if context_mode is not None else str(mcfg.get("context_mode", "pooled"))
     if arch == "unet_od":
-        return ODNisslGenerator(in_channels=3, width=width, context_mode=cmode)
+        return ODNisslGenerator(
+            in_channels=3,
+            width=width,
+            context_mode=cmode,
+            output_mode=str(mcfg.get("output_mode", "od")).lower(),
+        )
     if arch == "resnet_od":
         return ODResNetGenerator(
             in_channels=3,
